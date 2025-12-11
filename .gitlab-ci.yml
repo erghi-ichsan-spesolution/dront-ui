@@ -1,0 +1,118 @@
+workflow:
+  rules:
+    - if: '$GITLAB_USER_NAME == "DEPLOY_TOKEN_PUSH"'
+      when: never
+    - if: '$CI_COMMIT_REF_NAME =~ /^(dev|main|release\/rc|release\/beta)$/'
+      when: always
+    - when: never
+
+.git_setup_template: &git_setup
+  - apk add --no-cache git
+  - git fetch --all
+  - git checkout "$CI_COMMIT_REF_NAME"
+  - git remote set-url origin https://${GITLAB_DEPLOY_USER}:${DEPLOY_TOKEN_PUSH}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git
+
+stages:
+  - install
+  - build
+  - release
+  - deploy
+
+default:
+  image: oven/bun:1-alpine
+  before_script:
+    - bun --version
+  cache:
+    key:
+      files:
+        - bun.lock
+    paths:
+      - node_modules/
+
+install:
+  stage: install
+  script:
+    - bun install --frozen-lockfile
+  only:
+    - main
+    - dev
+    - release/rc
+    - release/beta
+
+build:
+  stage: build
+  image: node:22-alpine
+  variables:
+    NODE_OPTIONS: '${NODE_OPTIONS}'
+  before_script:
+    - node --version
+  script:
+    - if [ ! -d node_modules ]; then echo "No cache, installing deps"; exit 1; fi
+    - npm run ci:build
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 24h
+  only:
+    - main
+    - dev
+    - release/rc
+    - release/beta
+
+release:
+  stage: release
+  image: node:22-alpine
+  before_script: *git_setup
+  script:
+    - npx -p semantic-release@24 -p @semantic-release/changelog@6 -p @semantic-release/git@10 -p conventional-changelog-conventionalcommits@9 semantic-release
+  only:
+    - main
+    - dev
+    - release/rc
+    - release/beta
+  dependencies:
+    - build
+  needs:
+    - job: build
+      artifacts: true
+  artifacts:
+    paths:
+      - package.json
+    expire_in: 24h
+
+deploy:
+  stage: deploy
+  image: node:22-alpine
+  before_script:
+    - echo "@dront:registry=https://${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/packages/npm/" > .npmrc
+    - echo "//${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${DEPLOY_TOKEN_PUSH}" >> .npmrc
+  script:
+    - if [ ! -d dist ]; then echo "No dist path"; exit 1; fi
+    - |
+      if [ "$CI_COMMIT_REF_NAME" = "main" ]; then
+        export PUBLISH_TAG=latest
+      elif [ "$CI_COMMIT_REF_NAME" = "release/rc" ]; then
+        export PUBLISH_TAG=rc
+      elif [ "$CI_COMMIT_REF_NAME" = "release/beta" ]; then
+        export PUBLISH_TAG=beta
+      elif [ "$CI_COMMIT_REF_NAME" = "dev" ]; then
+        export PUBLISH_TAG=alpha
+      else
+        export PUBLISH_TAG=latest
+      fi
+    - npm publish --tag ${PUBLISH_TAG}
+  after_script:
+    - rm -f .npmrc
+  dependencies:
+    - build
+    - release
+  needs:
+    - job: build
+      artifacts: true
+    - job: release
+      artifacts: true
+  only:
+    - main
+    - dev
+    - release/rc
+    - release/beta
